@@ -39,7 +39,7 @@ jobs:
       - name: Build EXE
         shell: pwsh
         run: |
-          pyinstaller --noconfirm --clean --onefile --console `
+          pyinstaller --noconfirm --clean --onefile --windowed `
             --name "SKYBOX STUDIO" `
             --add-data "$env:APP_DIR\ui;ui" `
             --distpath dist `
