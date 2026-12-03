@@ -1,3 +1,67 @@
+from __future__ import annotations
+import os, sys, json, re, shutil, zipfile, subprocess, time, random
+import urllib.request, urllib.error, uuid, ctypes
+from pathlib import Path
+from datetime import datetime
+
+try:
+    import webview
+except ImportError:
+    print('pywebview가 설치되지 않았습니다. 빌드된 EXE를 사용하거나 pywebview를 설치하세요.')
+    input('Enter를 누르면 종료합니다...')
+    raise SystemExit(1)
+
+APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent
+RESOURCE_DIR = Path(getattr(sys, '_MEIPASS', APP_DIR))
+DATA_DIR = APP_DIR / 'data'
+SKY_DIR = DATA_DIR / 'Skyboxes'
+BACKUP_DIR = DATA_DIR / 'Backups'
+CONFIG_FILE = DATA_DIR / 'settings.json'
+for p in (SKY_DIR, BACKUP_DIR):
+    p.mkdir(parents=True, exist_ok=True)
+
+# 공개 GitHub 저장소의 licenses.json을 매 실행마다 확인합니다.
+LICENSE_URL = 'https://raw.githubusercontent.com/seoho11/SKYBOX-STUDIO-LICENSE/main/licenses.json'
+LICENSE_TIMEOUT_SECONDS = 10
+
+
+def _license_message(text: str, title: str = 'SKYBOX STUDIO - 인증') -> None:
+    try:
+        ctypes.windll.user32.MessageBoxW(None, text, title, 0x10)
+    except Exception:
+        print(text)
+        try:
+            input('Enter를 누르면 종료합니다...')
+        except Exception:
+            pass
+
+
+def _device_id_file() -> Path:
+    base = os.environ.get('LOCALAPPDATA')
+    if base:
+        root = Path(base) / 'SKYBOX_STUDIO'
+    else:
+        root = Path.home() / '.skybox_studio'
+    root.mkdir(parents=True, exist_ok=True)
+    return root / 'device_id.txt'
+
+
+def get_or_create_device_id() -> str:
+    path = _device_id_file()
+    try:
+        value = path.read_text(encoding='utf-8').strip()
+        if re.fullmatch(r'[0-9a-fA-F-]{36}', value):
+            return value.lower()
+    except Exception:
+        pass
+    value = str(uuid.uuid4())
+    path.write_text(value, encoding='utf-8')
+    return value
+
+
+def check_license_at_startup() -> tuple[bool, str, str]:
+    device_id = get_or_create_device_id()
+    # CDN 캐시로 이전 ON/OFF 값이 오래 보이지 않도록 요청별 쿼리 문자열을 붙입니다.
     url = f'{LICENSE_URL}?v={time.time_ns()}'
     request = urllib.request.Request(url, headers={'User-Agent': 'SKYBOX-STUDIO-License-Check/1.0', 'Cache-Control': 'no-cache'})
     try:
@@ -30,162 +94,3 @@
 
 FACE_ALIASES = {'bk':'bk','back':'bk','dn':'dn','bottom':'dn','ft':'ft','front':'ft','lf':'lf','left':'lf','rt':'rt','right':'rt','up':'up','top':'up'}
 REQUIRED = ['bk','dn','ft','lf','rt','up']
-
-
-def face_of(filename: str):
-    stem = Path(filename).stem.lower()
-    m = re.search(r'(?:^|[_\-\.])(bk|back|dn|bottom|ft|front|lf|left|rt|right|up|top)$', stem)
-    if not m:
-        m = re.search(r'(?:sky\d*[_-]?)(bk|dn|ft|lf|rt|up)$', stem)
-    return FACE_ALIASES.get(m.group(1)) if m else None
-
-
-def safe_name(s: str):
-    s = re.sub(r'[\\/:*?"<>|]+', '_', (s or '').strip()).strip(' .')
-    return (s[:64] or 'my_skybox')
-
-
-class Bridge:
-    def __init__(self):
-        self.settings = self._load_settings()
-        self.last_random = ''
-
-    def _load_settings(self):
-        defaults = {'autoClose': True, 'autoLaunch': True, 'excludePrevious': True,
-                    'accent':'#5687F5', 'bg':'#111827', 'text':'#E8EEF9',
-                    'robloxSkyPath':'', 'skyboxFixBat':''}
-        try:
-            if CONFIG_FILE.exists():
-                defaults.update(json.loads(CONFIG_FILE.read_text(encoding='utf-8')))
-        except Exception:
-            pass
-        return defaults
-
-    def _save(self):
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(json.dumps(self.settings, ensure_ascii=False, indent=2), encoding='utf-8')
-
-    def get_status(self):
-        self._refresh_roblox_paths()
-        sets = self.get_skyboxes()
-        ver = self._roblox_version()
-        return {'skyboxes': sets, 'count': len(sets), 'robloxVersion': ver or '설치 경로를 찾을 수 없음',
-                'robloxFound': bool(ver), 'skyboxPath': str(SKY_DIR), 'settings': self.settings}
-
-    def get_skyboxes(self):
-        result = []
-        for folder in sorted([p for p in SKY_DIR.iterdir() if p.is_dir()], key=lambda p:p.name.lower()):
-            files = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower()=='.tex']
-            faces = {face_of(p.name) for p in files}
-            missing = [f for f in REQUIRED if f not in faces]
-            result.append({'name':folder.name,'files':[{'name':p.name,'size':p.stat().st_size} for p in files], 'isValid':not missing, 'missing':missing})
-        return result
-
-    def _extract_files(self, paths):
-        collected = []
-        for raw in paths:
-            p = Path(raw)
-            if p.suffix.lower()=='.zip':
-                with zipfile.ZipFile(p) as z:
-                    for info in z.infolist():
-                        if info.is_dir() or Path(info.filename).suffix.lower()!='.tex':
-                            continue
-                        collected.append((Path(info.filename).name,z.read(info)))
-            elif p.suffix.lower()=='.tex':
-                collected.append((p.name,p.read_bytes()))
-        by_face = {}
-        for name,data in collected:
-            face = face_of(name)
-            if face and face not in by_face:
-                by_face[face] = (name,data)
-        missing = [f for f in REQUIRED if f not in by_face]
-        if missing:
-            raise ValueError('6면 TEX 파일을 찾지 못했습니다. 누락: '+', '.join(missing))
-        return [by_face[k] for k in REQUIRED]
-
-    def select_files(self):
-        result = webview.windows[0].create_file_dialog(webview.OPEN_DIALOG, allow_multiple=True,
-            file_types=('TEX and ZIP (*.tex;*.zip)', 'All files (*.*)'))
-        return list(result or [])
-
-    def select_sky_folder(self):
-        result = webview.windows[0].create_file_dialog(webview.FOLDER_DIALOG)
-        return str(result[0]) if result else ''
-
-    def select_fix_bat(self):
-        result = webview.windows[0].create_file_dialog(webview.OPEN_DIALOG, allow_multiple=False,
-            file_types=('Batch files (*.bat)', 'All files (*.*)'))
-        return str(result[0]) if result else ''
-
-    def import_skybox(self, name, paths):
-        files = self._extract_files(paths)
-        base = safe_name(name); final = base; n = 2
-        while (SKY_DIR/final).exists():
-            final = f'{base}{n}'; n += 1
-        dest = SKY_DIR/final; dest.mkdir(parents=True)
-        try:
-            for fname,data in files:
-                (dest/Path(fname).name).write_bytes(data)
-        except Exception:
-            shutil.rmtree(dest, ignore_errors=True); raise
-        return {'ok':True,'name':final,'message':f'{final} 등록 완료'}
-
-    def delete_skybox(self, name):
-        target = SKY_DIR/safe_name(name)
-        if not target.exists() or not target.is_dir():
-            raise ValueError('해당 스카이박스를 찾을 수 없습니다.')
-        shutil.rmtree(target)
-        return {'ok':True,'message':f'{name} 삭제 완료'}
-
-    def _roblox_roots(self):
-        local = os.environ.get('LOCALAPPDATA')
-        if not local:
-            return []
-        base = Path(local)/'Roblox'/'Versions'
-        if not base.exists():
-            return []
-        dirs = [p for p in base.iterdir() if p.is_dir() and (p/'RobloxPlayerBeta.exe').exists()]
-        return sorted(dirs, key=lambda p:(p/'RobloxPlayerBeta.exe').stat().st_mtime, reverse=True)
-
-    def _roblox_version(self):
-        roots = self._roblox_roots()
-        return roots[0].name if roots else None
-
-    def _refresh_roblox_paths(self):
-        """Roblox 업데이트로 버전 폴더가 바뀌면 저장된 sky 경로를 최신 폴더로 갱신합니다."""
-        roots = self._roblox_roots()
-        if not roots:
-            return False
-
-        latest_root = roots[0]
-        local = os.environ.get('LOCALAPPDATA')
-        if not local:
-            return False
-        versions_base = (Path(local) / 'Roblox' / 'Versions').resolve()
-
-        raw_target = (self.settings.get('robloxSkyPath') or '').strip()
-        candidate = None
-
-        if raw_target:
-            current_target = Path(raw_target).expanduser()
-            try:
-                relative = current_target.resolve(strict=False).relative_to(versions_base)
-                # Versions\\<버전폴더>\\ 뒤의 하위 경로(content\\sky 등)를 유지합니다.
-                if len(relative.parts) >= 2:
-                    candidate = latest_root.joinpath(*relative.parts[1:])
-            except (ValueError, OSError):
-                # Roblox Versions 폴더 밖의 사용자 지정 경로는 자동으로 덮어쓰지 않습니다.
-                return False
-        else:
-            # 아직 경로가 설정되지 않은 경우 기본 Roblox sky 폴더를 자동 탐색합니다.
-            candidate = latest_root / 'content' / 'sky'
-
-        if candidate is None or not candidate.is_dir():
-            return False
-
-        new_path = str(candidate)
-        if new_path != raw_target:
-            self.settings['robloxSkyPath'] = new_path
-            self._save()
-            return True
-        return False
